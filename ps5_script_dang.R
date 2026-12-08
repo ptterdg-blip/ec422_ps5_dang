@@ -375,4 +375,49 @@ score(rec_fc_12)
 # Why: there are few recessions to learn from (~10 since 1954, 6 in the test sample), and consecutive recession months aren't independent information.The forest overfits to a handful of episodes and gives jumpy probabilities.
 # The logit's smooth, monotone S-shape adds a little bias but removes a lot of variance, which is a better trade-off with so few events.
 
+# 4.4 A Closer look at the Short Horizon
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+# The forecast gives little warning. It stays low before each recession and rises only once one is under way, often peaking near the
+# end (e.g., 2009, 2020). For a policymaker, this signal comes too late to  prevent a recession, since policy acts with lags. It helps confirm a
+# recession, and not predict one.
+
+# 4.4b
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# 4.4b: The ROC curve bows well above the diagonal (AUC 0.884), so the
+# forecast separates recession months from normal months well.
+# Calibration is mixed:
+#   (0, 0.1]:   forecast 0.069 vs actual 0.004, too high
+#   (0.1, 0.2]: forecast 0.134 vs actual 0.118, about right
+#   (0.2, 0.4]: forecast 0.278 vs actual 0.447, too low
+#   (0.4, 1]:   forecast 0.609 vs actual 0.417, too high (overconfident)
+# So the forecasts are well calibrated only in the 10-20% range.
+
+# 4.4c: TPR = 0.491: the rule catches about half of recession months
+# (the manufacturer cuts production ahead of ~49% of them).
+# FPR = 0.058: it falsely signals in ~6% of non-recession months
+# (unnecessary cutbacks).
+# If missing a recession is much costlier than a false alarm, LOWER the
+# threshold: it catches more recessions (higher TPR) at the cost of more
+# false alarms (higher FPR).
+
+
 
