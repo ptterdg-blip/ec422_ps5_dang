@@ -277,5 +277,102 @@ elec_fc |>
 
 # 3.4
 
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+saveRDS(elec_fc2, "results/elec_fc2.rds")
+
+# 3.4: Adding yesterday's temperature helps both models, but helps the
+# regression much more. Quadratic RMSE: ~0.337 -> 0.272 (~19% drop).
+# Boosting RMSE: ~0.315 -> ~0.300 (~5% drop; check against your output).
+# The quadratic with TempLag1 is now the best model overall.
+# Lesson: better features can matter more than a fancier model. A simple
+# regression with a well-motivated feature (heat building up over a hot
+# spell) beat boosting given the same information.
+
+# 4.1 The Data
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+
+# 4.2 The HOrse Race at Horizon h
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+# 4.3 Brier Scores and AUC
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+# 4.3a: h = 3: the unemployment change is best (Brier 0.0819 vs benchmark  0.0965, AUC 0.884). The term spread is worse than the benchmark.
+# h = 12: the term spread is best (Brier 0.0843 vs benchmark 0.0924, AUC 0.815). The unemployment change is worse than the benchmark.
+# Neither single predictor beats the benchmark at both horizons (only logit_both does).
+# Why: the term spread is a leading indicator (an inverted curve signals a  recession ~1 year ahead). Rising unemployment is coincident: it shows up
+# as a recession starts, so it only helps at short horizons.
+
+# 4.3b: The forest never wins. At h = 3 it beats the benchmark (Brier 0.0917) but is worse than logit_unemp (0.0819) and logit_both (0.0853). Its AUC
+# (0.823) ties logit_both and is below logit_unemp (0.884). At h = 12 its Brier (0.0937) is worse than the benchmark (0.0924), and its AUC (0.757) is below logit_term (0.815) and logit_both (0.790).
+# Why: there are few recessions to learn from (~10 since 1954, 6 in the test sample), and consecutive recession months aren't independent information.The forest overfits to a handful of episodes and gives jumpy probabilities.
+# The logit's smooth, monotone S-shape adds a little bias but removes a lot of variance, which is a better trade-off with so few events.
 
 
