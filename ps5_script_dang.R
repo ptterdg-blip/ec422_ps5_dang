@@ -135,6 +135,49 @@ saveRDS(list(e_ar = e_ar, e_ridge = e_ridge, e_lasso = e_lasso,
 # The number of series kept is fairly stable. It stays between 15 and 24 in every training sample, about 15 by 2019. The lasso consistently chooses a small, sparse model with about 15% of the available series. A stable count does not by itself mean the same series are chosen. 
 # In my run, 11 series (for example USTPU, NDMANEMP, IPMAT, CLAIMSx and CUSR0000SAS) were kept in all 360 samples, while 34 different series were kept at least once. So the lasso's selection has a stable core, and the marginal predictors around it change as the sample grows. This is typical when many predictors are correlated with each other.
 
+# 2.5 Sparse vs. Dense: Housing Starts
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>                # choose lambda on the validation sample
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+race_results <- bind_rows(penalized_race("UNRATE"),   # should match 2.4
+                          penalized_race("HOUST"))
+race_results
+saveRDS(race_results, "results/race_results.rds")
+
+# For housing starts, the lasso (RMSE ≈ 0.0761) roughly ties the AR(1) (≈ 0.0765), while ridge does much worse (≈ 0.102, about 33% above the AR(1)). For unemployment, ridge beat the AR(1).
+
+# Forecasting log housing starts is a sparse problem. One predictor, this month's value of HOUST, does almost all the work. The AR(1) coefficient is close to 1 (about 0.97 in the final training sample).
+# Ridge penalizes every coefficient toward zero and can only shrink them, never drop any. With lambda chosen on the validation sample, it shrinks the coefficient on HOUST far below 1 (about 0.10 in the final training sample)
+# and spreads the explanatory weight thinly over many weakly related series. That throws away most of the persistence. The lasso can instead set most coefficients exactly to zero and keep a few large ones (only 7 series in the final sample, with large weight on the housing series).
+# It behaves much like the AR(1). Unemployment changes are more of a dense problem: many labor, output and housing series each add a little information. Ridge's "small weight on everything" suits that case, which is why it did reasonably well there.
+
+
 
 
 
