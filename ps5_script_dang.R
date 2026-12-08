@@ -177,7 +177,105 @@ saveRDS(race_results, "results/race_results.rds")
 # and spreads the explanatory weight thinly over many weakly related series. That throws away most of the persistence. The lasso can instead set most coefficients exactly to zero and keep a few large ones (only 7 series in the final sample, with large weight on the housing series).
 # It behaves much like the AR(1). Unemployment changes are more of a dense problem: many labor, output and housing series each add a little information. Ridge's "small weight on everything" suits that case, which is why it did reasonably well there.
 
+# 3.1 The Data
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
 
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily peak electricity demand vs. daily maximum temperature, Victoria 2012-2014",
+       x = "Daily maximum temperature (°C)", y = "Peak half-hourly demand (GW)") +
+  theme_minimal()
+
+# The relationship is strongly nonlinear and U-shaped, and steeper on the hot side. Peak demand is lowest on mild days.
+# It rises on cool days, when heating is used, and rises very sharply on hot days, when air conditioning is used. Days above 35 °C average about 7.8 GW, and the most extreme days 
+# are above 9 GW. Because of this shape, the simple correlation between Peak and Temp is small (about 0.11), even though temperature is the key driver of peak demand.
+
+# 3.2 Tune Boosting on a Validation Sample
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+saveRDS(xgb_grid, "results/xgb_grid.rds")
+
+# The grid tries 3 × 2 × 2 = 12 combinations. The chosen combination is depth 2, learning rate 0.3, 100 trees (validation RMSE ≈ 0.315). Shallow trees do better.
+# The depth-2 models take the top two spots, and every depth-6 model is near the bottom. With only one year (about 360 days) of training data, deep trees overfit. 
+# Shallow trees with many boosting rounds capture the main effects (temperature, day of week, lags) without chasing noise.
+
+# 3.3 The Horse Race
+ 
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)            # 3.3a
+saveRDS(elec_fc, "results/elec_fc.rds")
+
+# 3.3b: 
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |>
+  filter(Actual > max(elec$Peak[year(elec$Date) <= 2013])) |>
+  select(Date, Actual, quadratic, forest, boosting)
+# The 2012-13 record peak was ~8.90 GW. Five days in 2014 beat it
+# The forest and boosting forecast too low on all five days. The quadratic
+# regression forecast at or above the actual peak (it overshot on the hottest days).
+# Why: trees don't extrapolate. A tree's forecast is an average of training
+# values, so it can't go above the highest peak it has seen. The quadratic
+# keeps rising with temperature, so it can forecast a new record.
+# For a grid operator, underpredicting extreme peaks is the costliest error
+# (not enough capacity, risk of blackouts), so the trees' low forecasts on
+# record days matter more than their average RMSE.
+
+# 3.4
 
 
 
